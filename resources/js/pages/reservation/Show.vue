@@ -45,6 +45,7 @@ interface Order {
     status: string;
     variable_symbol: string;
     payment_note: string;
+    cancelled_amount: number;
 }
 
 interface Location {
@@ -63,11 +64,14 @@ const props = defineProps<{
     userRole: string;
 }>();
 
+const cancelledAmount = computed(() => Number(props.order.cancelled_amount ?? 0));
+
 const totalPrice = computed(() => {
-    return props.tickets.reduce(
+    const tickets = props.tickets.reduce(
         (sum, ticket) => sum + ticket.price * (ticket.amount ?? 1),
         0,
     );
+    return Math.max(0, Math.round((tickets - cancelledAmount.value) * 100) / 100);
 });
 
 const getStatusBadgeClass = (status: string) => {
@@ -261,6 +265,13 @@ const getStatusText = (status: string) => {
                                     <span class="font-semibold text-foreground">
                                         {{ ticket.price * ticket.amount }} €
                                     </span>
+                                </div>
+                                <div
+                                    v-if="cancelledAmount > 0"
+                                    class="flex justify-between items-center py-2 border-b border-sidebar-border/50 last:border-0"
+                                >
+                                    <span class="text-foreground">Zrušené miesta</span>
+                                    <span class="font-semibold text-foreground">−{{ cancelledAmount }} €</span>
                                 </div>
                                 <div class="flex justify-between items-center py-3 text-lg font-bold border-t-2 border-sidebar-border mt-3">
                                     <span class="text-foreground">Celkom:</span>

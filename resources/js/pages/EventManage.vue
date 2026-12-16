@@ -74,6 +74,7 @@ interface Order {
     variable_symbol: string;
     url_slug: string;
     created_at: string;
+    cancelled_amount: number;
     tickets: Array<Ticket & { pivot: { amount: number } }>;
     reservations: Reservation[];
 }
@@ -268,26 +269,28 @@ const getStatusBadge = (status: string) => {
     }
 };
 
-const totalReservations = props.event.reserved_seats;
+// Computed, because cancelling a seat reloads the props without remounting the page
+const totalReservations = computed(() => props.event.reserved_seats);
 
-const confirmedOrders = props.event.orders.filter(
-    (o) => o.status === 'paid',
-).length;
-const pendingOrders = props.event.orders.filter(
-    (o) => o.status === 'pending',
-).length;
+const confirmedOrders = computed(
+    () => props.event.orders.filter((o) => o.status === 'paid').length,
+);
+const pendingOrders = computed(
+    () => props.event.orders.filter((o) => o.status === 'pending').length,
+);
+
+// Order total less the seats cancelled from it one by one
+const getOrderTotal = (order: Order) => {
+    const tickets = order.tickets.reduce((sum, ticket) => {
+        return sum + ticket.price * ticket.pivot.amount;
+    }, 0);
+    return Math.max(0, tickets - Number(order.cancelled_amount ?? 0));
+};
 
 const getTotalRevenue = () => {
     return props.event.orders
         .filter((o) => o.status === 'paid')
-        .reduce((sum, order) => {
-            return (
-                sum +
-                order.tickets.reduce((orderSum, ticket) => {
-                    return orderSum + ticket.price * ticket.pivot.amount;
-                }, 0)
-            );
-        }, 0);
+        .reduce((sum, order) => sum + getOrderTotal(order), 0);
 };
 
 // Filter and Pagination States
@@ -369,6 +372,87 @@ const cancelOrder = (orderSlug: string) => {
             },
         });
     }
+};
+
+// Cancelling a single seat: confirmation dialog, and the ticket the seat was paid with
+// when the order's tickets differ in price per seat
+const seatToCancel = ref<Reservation | null>(null);
+const isSeatCancelOpen = ref(false);
+const seatCancelTicketId = ref<number | null>(null);
+const seatCancelProcessing = ref(false);
+const seatCancelError = ref('');
+
+const ticketSeatPrice = (ticket: Ticket) =>
+    Math.round((ticket.price / Math.max(1, ticket.reservations)) * 100) / 100;
+
+const seatCancelTickets = computed(() => {
+    if (!selectedOrder.value) return [];
+    const seen = new Set<number>();
+    return selectedOrder.value.tickets.filter((ticket) => {
+        const price = ticketSeatPrice(ticket);
+        if (seen.has(price)) return false;
+        seen.add(price);
+        return true;
+    });
+});
+
+const isLastSeat = computed(
+    () => (selectedOrder.value?.reservations.length ?? 0) <= 1,
+);
+
+// What comes off the order: the chosen ticket's price per seat, or all that is left for the last seat
+const seatCancelAmount = computed(() => {
+    const order = selectedOrder.value;
+    if (!order) return 0;
+    const remaining = getOrderTotal(order);
+    if (isLastSeat.value) return remaining;
+    const ticket =
+        seatCancelTickets.value.length === 1
+            ? seatCancelTickets.value[0]
+            : seatCancelTickets.value.find(
+                  (t) => t.id === seatCancelTicketId.value,
+              );
+    return ticket ? Math.min(remaining, ticketSeatPrice(ticket)) : null;
+});
+
+const openSeatCancel = (reservation: Reservation) => {
+    seatToCancel.value = reservation;
+    seatCancelTicketId.value = null;
+    seatCancelError.value = '';
+    isSeatCancelOpen.value = true;
+};
+
+const cancelSeat = () => {
+    const order = selectedOrder.value;
+    const reservation = seatToCancel.value;
+    if (!order || !reservation) return;
+    const orderId = order.id;
+    const ticketId =
+        !isLastSeat.value && seatCancelTickets.value.length > 1
+            ? seatCancelTicketId.value
+            : null;
+
+    router.post(
+        `/order/${order.url_slug}/reservation/${reservation.id}/cancel`,
+        { ticket_id: ticketId },
+        {
+            preserveScroll: true,
+            preserveState: true,
+            onStart: () => (seatCancelProcessing.value = true),
+            onFinish: () => (seatCancelProcessing.value = false),
+            onSuccess: () => {
+                isSeatCancelOpen.value = false;
+                seatToCancel.value = null;
+                selectedOrder.value =
+                    props.event.orders.find((o) => o.id === orderId) ?? null;
+                if (!selectedOrder.value) isOrderDetailsOpen.value = false;
+            },
+            onError: (errors) => {
+                seatCancelError.value =
+                    errors.ticket_id ?? Object.values(errors)[0] ?? '';
+            },
+        },
+    );
 };
 
 const getTotalTicketCount = (order: Order) => {
@@ -488,7 +572,9 @@ const occupancy = computed(() =>
     props.event.seats_total
         ? Math.min(
               100,
-              Math.round((totalReservations / props.event.seats_total) * 100),
+              Math.round(
+                  (totalReservations.value / props.event.seats_total) * 100,
+              ),
           )
         : 0,
 );
@@ -1350,6 +1436,30 @@ const occupancy = computed(() =>
                             </div>
                         </div>
 
+                        <div
+                            v-if="Number(selectedOrder.cancelled_amount) > 0"
+                            class="-mt-4 flex items-center justify-between rounded-lg border border-red-200 bg-red-50 p-3 dark:border-red-800 dark:bg-red-950"
+                        >
+                            <p
+                                class="font-medium text-red-900 dark:text-red-100"
+                            >
+                                {{
+                                    selectedOrder.status === 'paid'
+                                        ? 'Zrušené miesta (na vrátenie)'
+                                        : 'Zrušené miesta'
+                                }}
+                            </p>
+                            <p
+                                class="text-lg font-bold text-red-900 dark:text-red-100"
+                            >
+                                −{{
+                                    formatPrice(
+                                        Number(selectedOrder.cancelled_amount),
+                                    )
+                                }}
+                            </p>
+                        </div>
+
                         <!-- Reservations -->
                         <div v-if="selectedOrder.reservations.length > 0">
                             <h3 class="mb-3 text-lg font-semibold">
@@ -1377,6 +1487,19 @@ const occupancy = computed(() =>
                                             {{ reservation.seat_number }}
                                         </p>
                                     </div>
+                                    <Button
+                                        v-if="
+                                            !isAdminVisitor &&
+                                            selectedOrder.status !== 'cancelled'
+                                        "
+                                        @click="openSeatCancel(reservation)"
+                                        variant="ghost"
+                                        size="sm"
+                                        class="h-8 w-8 p-0 text-red-600 hover:bg-red-100 hover:text-red-700 dark:hover:bg-red-900"
+                                        title="Zrušiť rezerváciu miesta"
+                                    >
+                                        <XIcon class="h-4 w-4" />
+                                    </Button>
                                 </div>
                             </div>
                         </div>
@@ -1402,6 +1525,103 @@ const occupancy = computed(() =>
                                 Zrušiť objednávku
                             </Button>
                         </div>
+                    </div>
+                </DialogContent>
+            </Dialog>
+
+            <!-- Cancel Single Seat Dialog -->
+            <Dialog v-model:open="isSeatCancelOpen">
+                <DialogContent class="max-w-md">
+                    <DialogHeader>
+                        <DialogTitle>Zrušiť rezerváciu miesta?</DialogTitle>
+                    </DialogHeader>
+                    <div
+                        v-if="selectedOrder && seatToCancel"
+                        class="space-y-4 text-sm"
+                    >
+                        <p>
+                            Miesto
+                            <strong>{{ seatToCancel.seat_number }}</strong>
+                            ({{ seatToCancel.guest_name }}) sa uvoľní a
+                            zákazníkovi
+                            <strong>{{ selectedOrder.email }}</strong> príde
+                            e-mail, že rezervácia bola zrušená.
+                        </p>
+
+                        <div
+                            v-if="!isLastSeat && seatCancelTickets.length > 1"
+                            class="space-y-2"
+                        >
+                            <p class="font-medium">
+                                Na aký lístok bolo miesto?
+                            </p>
+                            <label
+                                v-for="ticket in seatCancelTickets"
+                                :key="ticket.id"
+                                class="flex cursor-pointer items-center gap-2 rounded-lg border p-2"
+                            >
+                                <input
+                                    type="radio"
+                                    name="seat-cancel-ticket"
+                                    :value="ticket.id"
+                                    v-model="seatCancelTicketId"
+                                />
+                                <span class="flex-1">{{ ticket.title }}</span>
+                                <span class="text-muted-foreground"
+                                    >{{
+                                        formatPrice(ticketSeatPrice(ticket))
+                                    }}
+                                    za miesto</span
+                                >
+                            </label>
+                        </div>
+
+                        <p v-if="seatCancelAmount !== null">
+                            <template v-if="selectedOrder.status === 'paid'">
+                                Objednávka je zaplatená: v e-maile bude, že mu
+                                vrátime
+                                <strong>{{
+                                    formatPrice(seatCancelAmount)
+                                }}</strong
+                                >, a o túto sumu sa zníži príjem.
+                            </template>
+                            <template v-else>
+                                Suma objednávky sa zníži o
+                                <strong>{{
+                                    formatPrice(seatCancelAmount)
+                                }}</strong
+                                >.
+                            </template>
+                        </p>
+
+                        <p v-if="isLastSeat" class="font-medium text-red-600">
+                            Je to posledné miesto v objednávke, preto sa zruší
+                            aj celá objednávka.
+                        </p>
+
+                        <p v-if="seatCancelError" class="text-red-600">
+                            {{ seatCancelError }}
+                        </p>
+                    </div>
+                    <div class="flex gap-3 pt-2">
+                        <Button
+                            variant="outline"
+                            class="flex-1"
+                            @click="isSeatCancelOpen = false"
+                        >
+                            Späť
+                        </Button>
+                        <Button
+                            class="flex-1 bg-red-600 text-white hover:bg-red-700"
+                            :disabled="
+                                seatCancelProcessing ||
+                                seatCancelAmount === null
+                            "
+                            @click="cancelSeat"
+                        >
+                            <XIcon class="mr-2 h-4 w-4" />
+                            Zrušiť miesto
+                        </Button>
                     </div>
                 </DialogContent>
             </Dialog>
