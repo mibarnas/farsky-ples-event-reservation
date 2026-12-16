@@ -53,6 +53,7 @@ interface Order {
     variable_symbol: string;
     payment_note: string;
     qr_code: string;
+    cancelled_amount: number;
 }
 
 interface Location {
@@ -75,11 +76,15 @@ const flashSuccess = computed(
     () => (page.props as any).flash?.success as string | undefined,
 );
 
+// Seats cancelled one by one by the organiser come off the ticket total
+const cancelledAmount = computed(() => Number(props.order.cancelled_amount ?? 0));
+
 const totalPrice = computed(() => {
-    return props.tickets.reduce(
+    const tickets = props.tickets.reduce(
         (sum, ticket) => sum + ticket.price * (ticket.amount ?? 1),
         0,
     );
+    return Math.max(0, Math.round((tickets - cancelledAmount.value) * 100) / 100);
 });
 
 // Carousel state for QR codes
@@ -142,6 +147,9 @@ const currentQrUrl = computed(() => {
                         {{ ticket.title }} x {{ ticket.amount ?? 1 }} - {{
                             ticket.price * ticket.amount
                         }} €
+                    </div>
+                    <div v-if="cancelledAmount > 0" class="dark:text-white">
+                        Zrušené miesta - −{{ cancelledAmount }} €
                     </div>
                     <h2 class="mt-4 mb-4 text-2xl font-bold dark:text-white">
                         Vybrané miesta

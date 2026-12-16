@@ -19,10 +19,12 @@ class Order extends Model
         'payment_note',
         'url_slug',
         'qr_code',
+        'cancelled_amount',
     ];
 
     protected $casts = [
         'event_id' => 'integer',
+        'cancelled_amount' => 'float',
     ];
 
     public function event(): BelongsTo
@@ -43,14 +45,22 @@ class Order extends Model
     }
 
     /**
-     * Calculate the total price of all tickets in the order
+     * Price of all tickets in the order as it was placed
      */
-    public function getTotalPrice(): float
+    public function getTicketsTotal(): float
     {
         return $this->tickets->reduce(function ($sum, $ticket) {
             $amount = $ticket->pivot->amount ?? 1;
             return $sum + ($ticket->price * $amount);
         }, 0);
+    }
+
+    /**
+     * Calculate the total price of the order, less the seats cancelled from it
+     */
+    public function getTotalPrice(): float
+    {
+        return max(0, round($this->getTicketsTotal() - (float) $this->cancelled_amount, 2));
     }
 
     public function getRouteKeyName(): string

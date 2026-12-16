@@ -82,6 +82,7 @@ Route::get('order/{order:url_slug}', [OrderController::class, 'sent'])->name('or
 
 Route::post('order/{order:url_slug}/confirm', [OrderController::class, 'confirmOrder'])->middleware(['auth'])->name('order.confirm.post');
 Route::post('order/{order:url_slug}/cancel', [OrderController::class, 'cancelOrder'])->middleware(['auth'])->name('order.cancel');
+Route::post('order/{order:url_slug}/reservation/{reservation}/cancel', [OrderController::class, 'cancelReservation'])->middleware(['auth'])->name('reservation.cancel');
 
 // Reservation QR code scanning routes (for staff members)
 Route::get('reservation/{qrCode}', [ReservationController::class, 'show'])->middleware(['auth', 'verified'])->name('reservation.show');

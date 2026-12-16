@@ -82,6 +82,7 @@ class ReservationController extends Controller
                 'status' => $reservation->order->status,
                 'variable_symbol' => $reservation->order->variable_symbol,
                 'payment_note' => $reservation->order->payment_note,
+                'cancelled_amount' => $reservation->order->cancelled_amount,
             ],
             'event' => [
                 'id' => $event->id,

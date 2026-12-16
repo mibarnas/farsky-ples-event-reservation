@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Mail\OrderConfirmation;
 use App\Mail\OrderPending;
 use App\Mail\OrderCancelled;
+use App\Mail\ReservationCancelled;
 use App\Models\Event;
 use App\Models\Order;
 use App\Models\Reservation;
@@ -254,7 +255,7 @@ class OrderController extends Controller
         ]);
 
         return Inertia::render('order/Sent', [
-            'order' => $order->only(['id','name','email','phone','status', 'variable_symbol', 'payment_note', 'qr_code']),
+            'order' => $order->only(['id','name','email','phone','status', 'variable_symbol', 'payment_note', 'qr_code', 'cancelled_amount']),
             'event' => $shapedEvent,
             'tickets' => $tickets,
             'location' => $event->location,
@@ -341,6 +342,140 @@ class OrderController extends Controller
     }
 
     /**
+     * Cancel one seat of an order from the order detail on the event management page.
+     * The seat is freed, its price comes off the order total (and off the revenue when the
+     * order was paid), and the customer gets an e-mail. Cancelling the last seat cancels the order.
+     */
+    public function cancelReservation(Request $request, Order $order, Reservation $reservation)
+    {
+        $event = $order->event;
+
+        $user = $request->user();
+        $hasAccess = $event->user_id === $user->id ||
+                     $event->users()->where('user_id', $user->id)->whereIn('role', ['owner', 'manager', 'staff'])->exists();
+
+        if (!$hasAccess) {
+            abort(403, 'Nemáte oprávnenie na správu tohto podujatia.');
+        }
+
+        if ($reservation->order_id !== $order->id) {
+            abort(404);
+        }
+
+        $validated = $request->validate([
+            'ticket_id' => ['nullable', 'integer'],
+        ]);
+
+        $result = DB::transaction(function () use ($order, $reservation, $validated) {
+            $order = Order::whereKey($order->id)->lockForUpdate()->with('tickets')->firstOrFail();
+
+            if ($order->status === 'cancelled') {
+                return ['error' => 'Objednávka už bola zrušená.'];
+            }
+
+            $reservation = Reservation::whereKey($reservation->id)->where('order_id', $order->id)->first();
+            if (!$reservation) {
+                return ['error' => 'Táto rezervácia už bola zrušená.'];
+            }
+
+            $seatsLeft = Reservation::where('order_id', $order->id)->count() - 1;
+            $remaining = $order->getTotalPrice();
+
+            if ($seatsLeft === 0) {
+                // The last seat takes whatever is left, so the whole order adds up exactly
+                $seatPrice = $remaining;
+            } else {
+                $ticket = $this->ticketForCancelledSeat($order, $validated['ticket_id'] ?? null);
+                $seatPrice = min($remaining, round($ticket->price / max(1, (int) $ticket->reservations), 2));
+            }
+
+            $snapshot = [
+                'seat_number' => $reservation->seat_number,
+                'guest_name' => $reservation->guest_name,
+            ];
+
+            $reservation->delete();
+
+            $order->cancelled_amount = round((float) $order->cancelled_amount + $seatPrice, 2);
+            $wasPaid = $order->status === 'paid';
+            if ($seatsLeft === 0) {
+                $order->status = 'cancelled';
+            }
+            $order->save();
+
+            Log::info('Reservation cancelled', $snapshot + [
+                'order' => $order->variable_symbol,
+                'seat_price' => $seatPrice,
+                'was_paid' => $wasPaid,
+                'seats_left' => $seatsLeft,
+            ]);
+
+            return $snapshot + [
+                'order' => $order,
+                'seat_price' => $seatPrice,
+                'refund' => $wasPaid,
+                'seats_left' => $seatsLeft,
+            ];
+        });
+
+        if (isset($result['error'])) {
+            return redirect()->back()->with('error', $result['error']);
+        }
+
+        try {
+            $result['order']->load('event');
+            Mail::to($result['order']->email)->send(new ReservationCancelled(
+                $result['order'],
+                $result['seat_number'],
+                $result['guest_name'],
+                $result['seat_price'],
+                $result['refund'],
+                $result['seats_left'],
+            ));
+        } catch (\Exception $e) {
+            Log::error('Failed to send reservation cancelled email: ' . $e->getMessage());
+        }
+
+        return redirect()->back()->with('success', $result['seats_left'] === 0
+            ? 'Miesto bolo zrušené. Bolo to posledné miesto, preto je zrušená aj celá objednávka.'
+            : 'Miesto ' . $result['seat_number'] . ' bolo zrušené.');
+    }
+
+    /**
+     * The ticket a cancelled seat was bought with. When the order's tickets differ in price per
+     * seat, the organiser picks it in the confirmation dialog; otherwise any of them will do.
+     */
+    private function ticketForCancelledSeat(Order $order, ?int $ticketId)
+    {
+        $seatPrice = fn ($ticket) => round($ticket->price / max(1, (int) $ticket->reservations), 2);
+
+        if ($ticketId !== null) {
+            $ticket = $order->tickets->firstWhere('id', $ticketId);
+            if (!$ticket) {
+                throw ValidationException::withMessages([
+                    'ticket_id' => 'Vybraný lístok nepatrí k tejto objednávke.',
+                ]);
+            }
+            return $ticket;
+        }
+
+        if ($order->tickets->map($seatPrice)->unique()->count() > 1) {
+            throw ValidationException::withMessages([
+                'ticket_id' => 'Vyberte, na aký lístok bolo miesto zakúpené.',
+            ]);
+        }
+
+        $ticket = $order->tickets->first();
+        if (!$ticket) {
+            throw ValidationException::withMessages([
+                'ticket_id' => 'Objednávka nemá žiadne lístky.',
+            ]);
+        }
+
+        return $ticket;
+    }
+
+    /**
      * Preview CSV import - show what will happen without making changes
      */
     public function previewCsv(Request $request, $url_slug)
@@ -410,9 +545,7 @@ class OrderController extends Controller
 
             // Calculate total for each order
             $allPendingOrders->each(function ($order) {
-                $order->calculated_total = $order->tickets->sum(function ($ticket) {
-                    return $ticket->price * ($ticket->pivot->amount ?? 1);
-                });
+                $order->calculated_total = $order->getTotalPrice();
             });
 
             // Orders to confirm (in CSV, pending, and amount matches if provided)

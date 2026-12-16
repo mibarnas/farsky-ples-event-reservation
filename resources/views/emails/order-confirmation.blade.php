@@ -66,6 +66,10 @@
                 @endforeach
             </tbody>
         </table>
+        @if($order->cancelled_amount > 0)
+        <p>Zrušené miesta: −{{ number_format($order->cancelled_amount, 2) }} €</p>
+        @php $total = $order->getTotalPrice(); @endphp
+        @endif
         <div class="total">
             Celková suma: {{ number_format($total, 2) }} €
         </div>
